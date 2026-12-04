@@ -11,9 +11,8 @@ from __future__ import annotations
 
 import json
 import re
-import socket
 from dataclasses import dataclass
-from ipaddress import IPv6Address
+from ipaddress import IPv4Address, IPv6Address
 from urllib.parse import urlsplit
 
 import falcon
@@ -30,6 +29,27 @@ from keri.help import helping
 from keri.peer import exchanging
 
 logger = help.ogler.getLogger()
+
+
+def _normalizeIPv4Host(host: str) -> str:
+    """Expand a numeric browser host such as 127.1 to dotted IPv4."""
+    parts = host.removesuffix(".").split(".")
+    if len(parts) > 4:
+        raise ValueError(f"Invalid IPv4 host {host!r}.")
+    packed = bytearray()
+    for index, part in enumerate(parts):
+        if re.fullmatch(r"0x[0-9a-f]*", part):
+            value = int(part[2:] or "0", 16)
+        elif re.fullmatch(r"[0-9]+", part):
+            value = int(part, 8 if part.startswith("0") else 10)
+        else:
+            raise ValueError(f"Invalid IPv4 host {host!r}.")
+        # The final part occupies all remaining octets.
+        width = 5 - len(parts) if index == len(parts) - 1 else 1
+        if value >= 256 ** width:
+            raise ValueError(f"Invalid IPv4 host {host!r}.")
+        packed.extend(value.to_bytes(width, "big"))
+    return str(IPv4Address(bytes(packed)))
 
 
 def _normalizeCorsOrigin(origin: str) -> str:
@@ -50,11 +70,7 @@ def _normalizeCorsOrigin(origin: str) -> str:
             high, low = divmod(int(address.ipv4_mapped), 65536)
             host = f"[::ffff:{high:x}:{low:x}]"
     elif re.search(r"(?:^|\.)(?:[0-9]+|0x[0-9a-f]*)\.?$", host):
-        # Browsers expand numeric hosts such as 127.1 to dotted IPv4.
-        try:
-            host = socket.inet_ntoa(socket.inet_aton(host.removesuffix(".")))
-        except OSError as ex:
-            raise ValueError(f"Invalid IPv4 host in CORS origin {origin!r}.") from ex
+        host = _normalizeIPv4Host(host)
     if port_text is None:
         return f"{scheme}://{host}"
     port = int(port_text)

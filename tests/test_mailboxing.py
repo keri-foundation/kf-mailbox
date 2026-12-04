@@ -249,6 +249,7 @@ def test_public_app_cors_allowlist_and_boot_isolation():
 @pytest.mark.parametrize("origins", [
     "", "*,https://wallet.example", "https://wallet.example/path", "file://wallet.example",
     "null", "https://wallet.example:99999",
+    "http://4294967296", "http://0x100000000", "http://127.16777216",
 ])
 def test_mailbox_rejects_invalid_origins(origins):
     with pytest.raises(ValueError):
