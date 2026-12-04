@@ -19,6 +19,11 @@ def main(argv=None) -> int:
     parser.add_argument("--port", type=int, default=int(os.environ.get("KF_MAILBOX_PORT", "6732")))
     parser.add_argument("--base", default=os.environ.get("KF_MAILBOX_BASE", ""))
     parser.add_argument("--public-url", default=os.environ.get("KF_MAILBOX_PUBLIC_URL", ""))
+    parser.add_argument(
+        "--cors-allow-origins",
+        default=os.environ.get("KF_MAILBOX_CORS_ALLOW_ORIGINS", "*"),
+        help="Allowed CORS origins for the public mailbox API ('*' or comma-separated HTTP(S) origins).",
+    )
     args = parser.parse_args(argv)
 
     doers = setup(
@@ -28,6 +33,7 @@ def main(argv=None) -> int:
         port=args.port,
         base=args.base,
         publicUrlValue=args.public_url or None,
+        corsAllowOrigins=args.cors_allow_origins,
     )
     tock = float(os.environ.get("KF_MAILBOX_DOIST_TOCK", "0.03125"))
     doing.Doist(limit=0.0, tock=tock, real=True).do(doers=doers)
