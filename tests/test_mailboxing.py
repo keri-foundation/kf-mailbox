@@ -1,10 +1,12 @@
 # -*- encoding: utf-8 -*-
 """Smoke the hosted mailbox deposit path used by Locksmith IPEX forwarding."""
 import falcon
+import pytest
 from falcon import testing
 from keri.app import habbing
 from keri.app.forwarding import StreamPoster
-from keri.core.eventing import exchange, messagize
+from keri.app.httping import CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE
+from keri.core.eventing import exchange, messagize, query
 from keri.core.serdering import SerderKERI
 from keri.kering import Kinds, Roles, Schemes, Vrsn_2_0
 
@@ -28,12 +30,17 @@ def test_two_controllers_exchange_through_registered_mailbox():
             again = boot.simulate_post("/mailboxes", json={"aid": receiver.pre})
             assert again.json["eid"] == service.hab.pre
 
-            oobi = testing.TestClient(service.publicApp).simulate_get(f"/oobi/{service.hab.pre}/controller")
+            public = testing.TestClient(service.publicApp)
+            origin = {"Origin": "https://wallet.keri.foundation"}
+            oobi = public.simulate_get(f"/oobi/{service.hab.pre}/controller", headers=origin)
             assert oobi.status_code == 200
             assert oobi.headers["content-type"] == "application/cesr"
             assert service.hab.pre.encode() in oobi.content or len(oobi.content) > 0
 
-            public = testing.TestClient(service.publicApp)
+            assert oobi.headers["access-control-allow-origin"] == "*"
+            assert {"keri-aid", "cesr-attachment"} <= set(oobi.headers["access-control-expose-headers"].split(", "))
+            assert oobi.headers["keri-aid"] == service.hab.pre
+
             path = f"/oobi/{receiver.pre}/mailbox/{service.hab.pre}"
             assert public.simulate_get(path).status_code == 404
             service.parser.parse(ims=bytearray(receiver.replay(gvrsn=Vrsn_2_0)), local=False)
@@ -42,6 +49,7 @@ def test_two_controllers_exchange_through_registered_mailbox():
                 eid=service.hab.pre, role=Roles.mailbox, version=Vrsn_2_0), local=False)
             introduction = public.simulate_get(path)
             assert introduction.status_code == 200
+            assert introduction.headers["vary"] == "Origin"
             assert introduction.headers["content-type"] == "application/cesr"
             hby.psr.parse(ims=bytearray(introduction.content), local=False)
             assert sender.endsFor(receiver.pre)[Roles.mailbox][service.hab.pre][Schemes.http] == service.url
@@ -66,18 +74,40 @@ def test_two_controllers_exchange_through_registered_mailbox():
             request = list(messengers[0].client.requests)[0]
             assert request["method"] == "PUT"
 
-            req = falcon.Request(testing.create_environ(
-                method="PUT",
-                body=bytes(request["body"]),
-                headers={key: str(value) for key, value in request["headers"].items()},
-            ))
-            rep = falcon.Response()
-            service.httpEnd.on_put(req, rep)
-            assert rep.status == falcon.HTTP_204
+            headers = {key: str(value) for key, value in request["headers"].items()}
+            environ = testing.create_environ(
+                path="/", method="PUT", body=bytes(request["body"]), headers=headers | origin,
+            )
+            deposited = testing.StartResponseMock()
+            assert b"".join(service.publicApp(environ, deposited)) == b""
+            assert deposited.status == falcon.HTTP_204
+            assert deposited.headers_dict["access-control-allow-origin"] == "*"
             service.parser.parse(local=False)
 
             rows = list(service.mbx.cloneTopicIter(topic=f"{receiver.pre}/credential"))
             assert len(rows) == 1
+
+            qry = query(
+                pre=receiver.pre, route="mbx", query={"i": receiver.pre, "topics": {"/credential": 0}},
+                version=Vrsn_2_0, pvrsn=Vrsn_2_0, gvrsn=Vrsn_2_0, kind=Kinds.json,
+            )
+            signed = receiver.endorse(qry)
+            environ = testing.create_environ(
+                path="/", method="POST", body=bytes(qry.raw),
+                headers={
+                    **origin,
+                    "Content-Type": CESR_CONTENT_TYPE,
+                    "Accept": "text/event-stream",
+                    CESR_ATTACHMENT_HEADER: bytes(signed[qry.size:]).decode(),
+                },
+            )
+            # Capture initial headers without draining the open SSE stream.
+            start_response = testing.StartResponseMock()
+            service.publicApp(environ, start_response)
+            assert start_response.status == falcon.HTTP_200
+            assert start_response.headers_dict["content-type"] == "text/event-stream"
+            assert start_response.headers_dict["access-control-allow-origin"] == "*"
+            assert start_response.headers_dict["x-accel-buffering"] == "no"
 
             outsiderExn = exchange(
                 sender=sender.pre,
@@ -182,3 +212,44 @@ def test_boot_health_and_invalid_aid():
         assert rejected.status_code == 400
     finally:
         service.close(clear=True)
+
+
+def test_public_app_cors_allowlist_and_boot_isolation():
+    origin = "https://wallet.keri.foundation"
+    service = MailboxService(temp=True, corsAllowOrigins=f"HTTP://LOCALHOST:4173, {origin}:443, http://127.1:4173")
+    try:
+        public = testing.TestClient(service.publicApp)
+        requested = "content-type, cesr-attachment, cesr-destination"
+        headers = {
+            "Origin": origin,
+            "Access-Control-Request-Method": "PUT",
+            "Access-Control-Request-Headers": requested,
+        }
+        for wallet_origin in ("http://localhost:4173", origin, "http://127.0.0.1:4173"):
+            preflight = public.simulate_options("/", headers=headers | {"Origin": wallet_origin})
+            assert preflight.status_code == 200
+            assert preflight.headers["access-control-allow-origin"] == wallet_origin
+            assert {"PUT", "POST"} <= set(preflight.headers["access-control-allow-methods"].split(", "))
+            assert preflight.headers["access-control-allow-headers"] == requested
+            assert "access-control-allow-credentials" not in preflight.headers
+
+        for wallet_origin, allowed in ((origin, origin), ("https://other.example", None)):
+            missing = public.simulate_get("/missing", headers={"Origin": wallet_origin})
+            assert missing.status_code == 404
+            assert "origin" in missing.headers["vary"].lower().split(", ")
+            assert missing.headers.get("access-control-allow-origin") == allowed
+
+        headers["Access-Control-Request-Method"] = "POST"
+        internal = testing.TestClient(service.bootApp).simulate_options("/mailboxes", headers=headers)
+        assert "access-control-allow-origin" not in internal.headers
+    finally:
+        service.close(clear=True)
+
+
+@pytest.mark.parametrize("origins", [
+    "", "*,https://wallet.example", "https://wallet.example/path", "file://wallet.example",
+    "null", "https://wallet.example:99999",
+])
+def test_mailbox_rejects_invalid_origins(origins):
+    with pytest.raises(ValueError):
+        MailboxService(temp=True, corsAllowOrigins=origins)

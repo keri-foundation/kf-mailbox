@@ -10,7 +10,10 @@ not on the witness and not inside kf-boot.
 from __future__ import annotations
 
 import json
+import re
+import socket
 from dataclasses import dataclass
+from ipaddress import IPv6Address
 from urllib.parse import urlsplit
 
 import falcon
@@ -27,6 +30,56 @@ from keri.help import helping
 from keri.peer import exchanging
 
 logger = help.ogler.getLogger()
+
+
+def _normalizeCorsOrigin(origin: str) -> str:
+    """Return the HTTP(S) origin in the form sent by browsers."""
+    match = re.fullmatch(
+        r"(https?)://([a-z0-9._-]+|\[[0-9a-f:.]+\])(?::([0-9]+))?",
+        origin, re.IGNORECASE | re.ASCII,
+    )
+    if not match:
+        raise ValueError(f"Expected an HTTP(S) origin, got {origin!r}.")
+    scheme, host, port_text = match.groups()
+    scheme, host = scheme.lower(), host.lower()
+    if host.startswith("["):
+        address = IPv6Address(host[1:-1])
+        host = f"[{address}]"
+        if address.ipv4_mapped is not None:
+            # Browsers serialize mapped IPv4 addresses as two hexadecimal groups.
+            high, low = divmod(int(address.ipv4_mapped), 65536)
+            host = f"[::ffff:{high:x}:{low:x}]"
+    elif re.search(r"(?:^|\.)(?:[0-9]+|0x[0-9a-f]*)\.?$", host):
+        # Browsers expand numeric hosts such as 127.1 to dotted IPv4.
+        try:
+            host = socket.inet_ntoa(socket.inet_aton(host.removesuffix(".")))
+        except OSError as ex:
+            raise ValueError(f"Invalid IPv4 host in CORS origin {origin!r}.") from ex
+    if port_text is None:
+        return f"{scheme}://{host}"
+    port = int(port_text)
+    if port > 65535:
+        raise ValueError(f"Invalid port in CORS origin {origin!r}.")
+    return publicUrl(scheme, host, port)
+
+
+class PublicCORS(falcon.CORSMiddleware):
+    """Apply the browser policy to public mailbox responses."""
+
+    def __init__(self, origins):
+        allowed = [entry.strip() for entry in origins.split(",") if entry.strip()]
+        if not allowed:
+            raise ValueError("At least one CORS origin is required.")
+        super().__init__(
+            allow_origins="*" if allowed == ["*"] else [_normalizeCorsOrigin(origin) for origin in allowed],
+            expose_headers=("cesr-attachment", "keri-aid", "cesr-date", "content-type"),
+        )
+
+    def process_response(self, req, resp, resource, req_succeeded):
+        super().process_response(req, resp, resource, req_succeeded)
+        resp.append_header("Vary", "Origin")
+        if resp.content_type == "text/event-stream":
+            resp.set_header("X-Accel-Buffering", "no")
 
 
 @dataclass
@@ -230,6 +283,7 @@ class MailboxService(doing.DoDoer):
         port=6732,
         publicHost=None,
         publicPort=None,
+        corsAllowOrigins="*",
     ):
         self.scheme = scheme
         self.host = host
@@ -237,6 +291,7 @@ class MailboxService(doing.DoDoer):
         self.publicHost = publicHost or host
         self.publicPort = port if publicPort is None else publicPort
         self.url = publicUrl(scheme, self.publicHost, self.publicPort)
+        cors = PublicCORS(corsAllowOrigins)
 
         self.registrar = Registrar(name="kf-mailbox", headDirPath=headDirPath, temp=temp, base=base)
         self.hby = habbing.Habery(
@@ -278,7 +333,7 @@ class MailboxService(doing.DoDoer):
         self.bootApp.add_route("/mailboxes/{aid}", MailboxResourceEnd(self))
         self.bootApp.add_route("/health", HealthEnd())
 
-        self.publicApp = falcon.App()
+        self.publicApp = falcon.App(middleware=cors)
         self.publicApp.add_route("/", self.httpEnd)
         oobi = MailboxOOBIEnd(self)
         self.publicApp.add_route("/oobi", oobi)
@@ -344,6 +399,7 @@ def setup(
     keypath=None,
     certpath=None,
     cafilepath=None,
+    corsAllowOrigins="*",
 ):
     """Build boot and public HTTP servers around one mailbox operator.
 
@@ -371,6 +427,7 @@ def setup(
         port=port,
         publicHost=publicHost,
         publicPort=publicPort,
+        corsAllowOrigins=corsAllowOrigins,
     )
     bootServer = createHttpServer(host=bootHost, port=bootPort, app=service.bootApp, keypath=keypath, certpath=certpath, cafilepath=cafilepath)
     publicServer = createHttpServer(host=host, port=port, app=service.publicApp, keypath=keypath, certpath=certpath, cafilepath=cafilepath)
