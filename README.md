@@ -24,6 +24,8 @@ Defaults:
 
 `KF_MAILBOX_PUBLIC_URL` is the URL wallets should use when it differs from the bind address (for example `http://192.0.2.10:6732`).
 
+Set `KF_MAILBOX_CORS_ALLOW_ORIGINS` to a comma-separated list of wallet origins (for example `https://wallet.example,http://localhost:4173`) to restrict browser access to the public API. The default is `*`. The boot API does not enable CORS.
+
 Point kf-boot at the boot API and advertise the public URL:
 
 ```bash
