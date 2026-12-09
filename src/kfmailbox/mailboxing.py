@@ -31,27 +31,6 @@ from keri.peer import exchanging
 logger = help.ogler.getLogger()
 
 
-def _normalizeIPv4Host(host: str) -> str:
-    """Expand a numeric browser host such as 127.1 to dotted IPv4."""
-    parts = host.removesuffix(".").split(".")
-    if len(parts) > 4:
-        raise ValueError(f"Invalid IPv4 host {host!r}.")
-    packed = bytearray()
-    for index, part in enumerate(parts):
-        if re.fullmatch(r"0x[0-9a-f]*", part):
-            value = int(part[2:] or "0", 16)
-        elif re.fullmatch(r"[0-9]+", part):
-            value = int(part, 8 if part.startswith("0") else 10)
-        else:
-            raise ValueError(f"Invalid IPv4 host {host!r}.")
-        # The final part occupies all remaining octets.
-        width = 5 - len(parts) if index == len(parts) - 1 else 1
-        if value >= 256 ** width:
-            raise ValueError(f"Invalid IPv4 host {host!r}.")
-        packed.extend(value.to_bytes(width, "big"))
-    return str(IPv4Address(bytes(packed)))
-
-
 def _normalizeCorsOrigin(origin: str) -> str:
     """Return the HTTP(S) origin in the form sent by browsers."""
     match = re.fullmatch(
@@ -70,7 +49,7 @@ def _normalizeCorsOrigin(origin: str) -> str:
             high, low = divmod(int(address.ipv4_mapped), 65536)
             host = f"[::ffff:{high:x}:{low:x}]"
     elif re.search(r"(?:^|\.)(?:[0-9]+|0x[0-9a-f]*)\.?$", host):
-        host = _normalizeIPv4Host(host)
+        host = str(IPv4Address(host))
     if port_text is None:
         return f"{scheme}://{host}"
     port = int(port_text)
@@ -88,7 +67,7 @@ class PublicCORS(falcon.CORSMiddleware):
             raise ValueError("At least one CORS origin is required.")
         super().__init__(
             allow_origins="*" if allowed == ["*"] else [_normalizeCorsOrigin(origin) for origin in allowed],
-            expose_headers=("cesr-attachment", "keri-aid", "cesr-date", "content-type"),
+            expose_headers=("cesr-attachment", "keri-aid", "cesr-date"),
         )
 
     def process_response(self, req, resp, resource, req_succeeded):

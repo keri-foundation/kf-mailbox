@@ -216,7 +216,7 @@ def test_boot_health_and_invalid_aid():
 
 def test_public_app_cors_allowlist_and_boot_isolation():
     origin = "https://wallet.keri.foundation"
-    service = MailboxService(temp=True, corsAllowOrigins=f"HTTP://LOCALHOST:4173, {origin}:443, http://127.1:4173")
+    service = MailboxService(temp=True, corsAllowOrigins=f"HTTP://LOCALHOST:4173, {origin}:443, http://127.0.0.1:4173")
     try:
         public = testing.TestClient(service.publicApp)
         requested = "content-type, cesr-attachment, cesr-destination"
@@ -249,7 +249,7 @@ def test_public_app_cors_allowlist_and_boot_isolation():
 @pytest.mark.parametrize("origins", [
     "", "*,https://wallet.example", "https://wallet.example/path", "file://wallet.example",
     "null", "https://wallet.example:99999",
-    "http://4294967296", "http://0x100000000", "http://127.16777216",
+    "http://127.1:4173", "http://4294967296", "http://0x100000000", "http://127.16777216",
 ])
 def test_mailbox_rejects_invalid_origins(origins):
     with pytest.raises(ValueError):
