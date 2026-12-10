@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 
 from hio.base import doing
+from keri import help
 
 from kfmailbox.mailboxing import setup
+
+LOG_LEVELS = {"CRITICAL": logging.CRITICAL, "ERROR": logging.ERROR, "WARNING": logging.WARNING,
+              "INFO": logging.INFO, "DEBUG": logging.DEBUG}
 
 
 def main(argv=None) -> int:
@@ -24,7 +29,18 @@ def main(argv=None) -> int:
         default=os.environ.get("KF_MAILBOX_CORS_ALLOW_ORIGINS", "*"),
         help="Allowed CORS origins for the public mailbox API ('*' or comma-separated HTTP(S) origins).",
     )
+    parser.add_argument(
+        "--log-level",
+        default=os.environ.get("KF_MAILBOX_LOG_LEVEL") or "WARNING",
+        type=str.upper,
+        choices=list(LOG_LEVELS),
+        help="Log level for kfmailbox and keripy (default WARNING).",
+    )
     args = parser.parse_args(argv)
+    if args.log_level not in LOG_LEVELS:  # argparse does not check a default against choices
+        parser.error(f"invalid KF_MAILBOX_LOG_LEVEL {args.log_level!r} (choose from {', '.join(LOG_LEVELS)})")
+    # kfmailbox and keripy log through the same hio ogler logger, which defaults to CRITICAL.
+    help.ogler.resetLevel(level=LOG_LEVELS[args.log_level], globally=True)
 
     doers = setup(
         bootHost=args.boot_host,

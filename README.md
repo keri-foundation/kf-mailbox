@@ -26,6 +26,10 @@ Defaults:
 
 Set `KF_MAILBOX_CORS_ALLOW_ORIGINS` to a comma-separated list of wallet origins (for example `https://wallet.example,http://localhost:4173`) to restrict browser access to the public API. The default is `*`. The boot API does not enable CORS.
 
+`--log-level` (or `KF_MAILBOX_LOG_LEVEL`) sets the log level for kf-mailbox and keripy: `CRITICAL`, `ERROR`, `WARNING` (default, also used when the variable is empty), `INFO` or `DEBUG`. Any other value stops startup with a usage error. The public `PUT /` and `POST /` deposits are answered `204` before the body is parsed, so a deposit that cannot be parsed or is refused still gets `204`. Those failures appear only in the log: keripy logs parse failures at `ERROR` ("Parser msg extraction error"), and kf-mailbox logs each refused `/fwd` at `WARNING` with a fixed reason.
+
+`/fwd` deposits sent by keripy `Poster.forward` (as of keripy 84ef932, which witness-hk uses to deliver witness query replies) are accepted. Each one logs an `INFO` line so you can tell when that compatibility path is no longer used.
+
 Point kf-boot at the boot API and advertise the public URL:
 
 ```bash

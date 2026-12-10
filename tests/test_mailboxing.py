@@ -10,6 +10,7 @@ import types
 import falcon
 import pytest
 from falcon import testing
+from keri import help as keri_help
 from keri import kering
 from keri.app import forwarding, habbing, httping
 from keri.app.forwarding import StreamPoster
@@ -21,7 +22,7 @@ from keri.core.serdering import SerderKERI
 from keri.kering import Kinds, Roles, Schemes, Vrsn_1_0, Vrsn_2_0
 from keri.peer import exchanging
 
-from kfmailbox import mailboxing
+from kfmailbox import cli, mailboxing
 from kfmailbox.mailboxing import MailboxService
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
@@ -783,3 +784,60 @@ def test_v1_fwd_with_v2_P_counter_still_accepted(world):
     drain(w.service)
     assert stored(w.service, w.holder.pre) == [w.replays[0]]
 
+
+# Observability
+
+
+@pytest.fixture
+def restoreLogLevel():
+    logger = mailboxing.logger
+    level, oglerLevel = logger.level, keri_help.ogler.level
+    yield logger
+    keri_help.ogler.level = oglerLevel
+    logger.setLevel(level)
+
+
+def test_cli_log_level(monkeypatch, restoreLogLevel):
+    logger = restoreLogLevel
+    monkeypatch.setattr(cli, "setup", lambda **kwa: [])
+    monkeypatch.setattr(cli.doing.Doist, "do", lambda self, doers=None, **kwa: None)
+    monkeypatch.delenv("KF_MAILBOX_LOG_LEVEL", raising=False)
+    assert cli.main(["--log-level", "info"]) == 0
+    assert logger.level == logging.INFO
+    assert logger.handlers
+    assert mailboxing.logger is parsing.logger is exchanging.logger
+    assert cli.main([]) == 0
+    assert logger.level == logging.WARNING
+    monkeypatch.setenv("KF_MAILBOX_LOG_LEVEL", "ERROR")
+    assert cli.main([]) == 0
+    assert logger.level == logging.ERROR
+    with pytest.raises(SystemExit):
+        cli.main(["--log-level", "bogus"])
+    # argparse does not check a default against choices, so the env value is checked by hand.
+    monkeypatch.setenv("KF_MAILBOX_LOG_LEVEL", "")  # e.g. compose with an unset ${VAR}
+    assert cli.main([]) == 0
+    assert logger.level == logging.WARNING
+    for bad in ("bogus", "warn", "notset", "basic_format"):
+        monkeypatch.setenv("KF_MAILBOX_LOG_LEVEL", bad)
+        with pytest.raises(SystemExit):
+            cli.main([])
+
+
+def test_extraction_failure_is_logged(world, keri_log):
+    w = world
+    records = keri_log(logging.WARNING)
+    deposit(w.service, mixedEnvelope(w.witness, "/not-fwd", w.replays[0], w.holder.pre))
+    drain(w.service)
+    assert [r for r in records.records
+            if r.levelno == logging.ERROR and "Parser msg extraction error" in r.getMessage()]
+
+
+def test_shim_use_logged_at_info(world, keri_log):
+    w = world
+    records = keri_log(logging.INFO)
+    w.service.registrar.allow(w.holder.pre)
+    for payload in w.replays:
+        deposit(w.service, w.forward(payload))
+        drain(w.service)
+    assert stored(w.service, w.holder.pre) == w.replays
+    assert len([m for m in records.messages(logging.INFO) if "legacy Poster.forward" in m]) == 3
