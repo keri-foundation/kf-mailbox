@@ -14,7 +14,7 @@ from keri import kering
 from keri.app import forwarding, habbing, httping
 from keri.app.forwarding import StreamPoster
 from keri.app.httping import CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE
-from keri.core import eventing, parsing, signing
+from keri.core import coring, eventing, parsing, signing
 from keri.core.counting import Codens, Counter
 from keri.core.eventing import exchange, messagize, query
 from keri.core.serdering import SerderKERI
@@ -609,3 +609,177 @@ def test_shim_log_line_quotes_unauthenticated_sender(world, keri_log):
     mailboxing.MailboxParser(version=Vrsn_2_0).parseOneBare(ims=ims, framed=True, processive=False)
     shim = [m for m in records.messages(logging.INFO) if "legacy Poster.forward" in m]
     assert len(shim) == 1 and "\n" not in shim[0] and "'B\\nforged log line'" in shim[0]
+
+
+# Negative / security
+
+
+def selfSignedFwd(hab, recp, payload, topic="replay", groups=1, editEvt=None):
+    """A v1 /fwd from any non-transferable AID, spelled with the v2 -P pathed counter.
+
+    kf-mailbox already accepts this spelling on main (d88bfcc), so it shows what the v1
+    /fwd handler lets an arbitrary self-signed sender do.
+    """
+    fwd, v1atc = exchanging.specialExchange(sender=hab.pre, route="/fwd",
+                                            modifiers=dict(pre=recp, topic=topic), attributes={},
+                                            embeds=dict(evt=bytearray(payload)), version=Vrsn_1_0)
+    if editEvt is not None:
+        sad = fwd.sad
+        embeds = dict(sad["e"])
+        embeds["evt"] = editEvt(dict(embeds["evt"]))
+        embeds["d"] = ""
+        _, embeds = coring.Saider.saidify(sad=embeds, label="d")
+        sad["e"], sad["d"] = embeds, ""
+        fwd = SerderKERI(sad=sad, makify=True)
+    v1atc = bytes(v1atc)
+    count = Counter(qb64b=v1atc, version=Vrsn_1_0).count
+    group = Counter(Codens.PathedMaterialCouples, count=count, version=Vrsn_2_0).qb64b + v1atc[4:]
+    body = bytes(hab.endorse(serder=fwd, last=False, framed=True, gvrsn=Vrsn_2_0)) + group * groups
+    return body, fwd.said
+
+
+def test_unregistered_recipient_rejected(world, keri_log):
+    w = world
+    records = keri_log(logging.WARNING)
+    deposit(w.service, w.forward(w.replays[0]))
+    drain(w.service)
+    assert stored(w.service, w.holder.pre) == []
+    assert [m for m in records.messages(logging.WARNING) if "recipient not registered" in m]
+
+
+def _flipTopic(a, b):
+    """Envelope a with topic changed and the body re-SAIDed, so only the cigar can reject it."""
+    sa = a.index(b'{"v":"KERI10JSON')
+    exn = SerderKERI(raw=bytearray(a[sa:]))
+    sad = exn.sad
+    sad["q"] = dict(sad["q"], topic="replaz")
+    forged = SerderKERI(sad=sad, makify=True)
+    assert forged.size == exn.size and forged.said != exn.said
+    SerderKERI(raw=bytearray(forged.raw))  # the forged body parses: SAID and version are valid
+    return a[:sa] + forged.raw + a[sa + exn.size:]
+
+
+def _spliceCigar(a, b):
+    """Envelope b's body with envelope a's valid cigar block (-MAh plus 132 bytes)."""
+    sa, sb = a.index(b'{"v":"KERI10JSON'), b.index(b'{"v":"KERI10JSON')
+    ea, eb = sa + SerderKERI(raw=bytearray(a[sa:])).size, sb + SerderKERI(raw=bytearray(b[sb:])).size
+    ca, cb = a[ea:ea + 136], b[eb:eb + 136]
+    assert ca.startswith(b"-MAh") and cb.startswith(b"-MAh") and ca != cb
+    return b[:eb] + ca + b[eb + 136:]
+
+
+@pytest.mark.parametrize("tamper", [_flipTopic, _spliceCigar])
+def test_cigar_covers_body(world, tamper):
+    w = world
+    w.service.registrar.allow(w.holder.pre)
+    forged = tamper(w.forward(w.replays[0]), w.forward(w.replays[1]))
+    deposit(w.service, forged)
+    drain(w.service)
+    assert stored(w.service, w.holder.pre) == []
+    assert stored(w.service, w.holder.pre, "replaz") == []
+
+
+def test_swapped_path_rejected(world, keri_log):
+    w = world
+    records = keri_log(logging.WARNING)
+    w.service.registrar.allow(w.holder.pre)
+    body = w.forward(w.replays[1])
+    good, other = coring.Pather(parts=["e", "evt"]).qb64b, coring.Pather(parts=["e", "d"]).qb64b
+    k = body.index(b"-LA", body.index(b'{"v":"KERI10JSON'))
+    count = Counter(qb64b=body[k:], version=Vrsn_1_0).count
+    assert body[k + 4:k + 4 + len(good)] == good
+    group = other + body[k + 4 + len(good):k + 4 + count * 4]
+    assert len(group) % 4 == 0
+    swapped = (body[:k] + Counter(Codens.PathedMaterialCouples, count=len(group) // 4,
+                                  version=Vrsn_1_0).qb64b + group + body[k + 4 + count * 4:])
+    deposit(w.service, swapped)
+    drain(w.service)
+    assert stored(w.service, w.holder.pre) == []
+    assert [m for m in records.messages(logging.WARNING)
+            if "v1 payload must be exactly one e.evt pathed group" in m]
+    deposit(w.service, body)
+    drain(w.service)
+    assert stored(w.service, w.holder.pre) == [w.replays[1]]
+
+
+def test_v1_duplicate_payload_rejected(world):
+    """Two e.evt couples: main stored them as one doubled payload."""
+    w = world
+    w.service.registrar.allow(w.holder.pre)
+    attacker = w.hby.makeHab(name="anyone", transferable=False, version=Vrsn_2_0)
+    body, said = selfSignedFwd(attacker, w.holder.pre, w.replays[0], groups=2)
+    deposit(w.service, body)
+    drain(w.service)
+    assert stored(w.service, w.holder.pre) == []
+    assert w.service.hby.db.exns.get(keys=(said,)) is None
+
+
+def test_v1_bad_said_rejected(world):
+    w = world
+    w.service.registrar.allow(w.holder.pre)
+    attacker = w.hby.makeHab(name="anyone", transferable=False, version=Vrsn_2_0)
+    wrong = SerderKERI(raw=bytearray(w.replays[1])).said
+
+    def editEvt(evt):
+        evt["d"] = wrong
+        return evt
+
+    body, said = selfSignedFwd(attacker, w.holder.pre, w.replays[2], editEvt=editEvt)
+    deposit(w.service, body)
+    drain(w.service)
+    assert stored(w.service, w.holder.pre) == []
+    assert w.service.hby.db.exns.get(keys=(said,)) is None
+
+
+@pytest.mark.parametrize("q", [
+    {"pre": "HOLDER"},
+    {"pre": "HOLDER", "topic": ""},
+    {"pre": "HOLDER", "topic": 5},
+    {"pre": "HOLDER", "topic": ["replay"]},
+    {"pre": ["HOLDER"], "topic": "replay"},
+    {"pre": {"i": "HOLDER"}, "topic": "replay"},
+    {"topic": "replay"},
+    ["HOLDER", "replay"],
+])
+def test_malformed_q_returns_false(world, q):
+    w = world
+    w.service.registrar.allow(w.holder.pre)
+    handler = mailboxing.RegisteredForwardHandler(hby=w.service.hby, mbx=w.service.mbx,
+                                                  registrar=w.service.registrar)
+    if isinstance(q, dict):
+        q = {key: w.holder.pre if value == "HOLDER" else
+             [w.holder.pre] if value == ["HOLDER"] else value for key, value in q.items()}
+    else:
+        q = [w.holder.pre if value == "HOLDER" else value for value in q]
+    good = dict(pre=w.holder.pre, topic="replay")
+    payload = w.replays[2]
+    child = SerderKERI(raw=bytearray(payload))
+    evt = [(coring.Pather(parts=["evt"]), bytearray(payload[child.size:]))]
+    nests = [dict(serder=child)]
+
+    def v1(modifiers):
+        return exchanging.specialExchange(sender=w.witness.pre, route="/fwd", modifiers=modifiers,
+                                          attributes={}, embeds=dict(evt=bytearray(payload)),
+                                          version=Vrsn_1_0)[0]
+
+    def v2(modifiers):
+        return exchange(sender=w.witness.pre, route="/fwd", modifiers=modifiers,
+                        attributes=dict(evt=coring.Diger(ser=child.raw).qb64),
+                        version=Vrsn_2_0, gvrsn=Vrsn_2_0, kind=Kinds.json)
+
+    assert handler.verify(serder=v1(good), attachments=evt) is True
+    assert handler.verify(serder=v2(good), attachments=[], nests=nests) is True
+    assert handler.verify(serder=v1(q), attachments=evt) is False
+    assert handler.verify(serder=v2(q), attachments=[], nests=nests) is False
+
+
+def test_v1_fwd_with_v2_P_counter_still_accepted(world):
+    """Documents the existing trust model: any self-signed sender may deposit for a registered AID."""
+    w = world
+    w.service.registrar.allow(w.holder.pre)
+    attacker = w.hby.makeHab(name="anyone", transferable=False, version=Vrsn_2_0)
+    body, _ = selfSignedFwd(attacker, w.holder.pre, w.replays[0])
+    deposit(w.service, body)
+    drain(w.service)
+    assert stored(w.service, w.holder.pre) == [w.replays[0]]
+

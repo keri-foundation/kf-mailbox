@@ -117,16 +117,48 @@ class Registrar(dbing.LMDBer):
 class RegisteredForwardHandler(forwarding.ForwardHandler):
     """Store /fwd bodies only for accounts kf-boot has registered."""
 
+    _V1_EVT_PATH = coring.Pather(parts=["evt"]).qb64  # Exchanger strips the leading "e"
+
     def __init__(self, hby, mbx, registrar: Registrar):
         super().__init__(hby=hby, mbx=mbx)
         self.registrar = registrar
 
     def verify(self, serder, attachments=None, nests=None):
+        """Accept a /fwd only for a registered recipient and exactly one bound payload.
+
+        Runs after the Exchanger has verified the sender's signature on the exn body. For v2,
+        keripy's ForwardHandler binds the single nested payload to ``a.evt``. For v1, require
+        the same here: one ``e.evt`` pathed group and a SAID-valid ``e.evt``. keripy
+        Poster.forward always sends exactly that.
+        """
         if not super().verify(serder, attachments=attachments, nests=nests):
-            return False
+            return self._reject(serder, "envelope check failed")
         modifiers = serder.ked.get("q") or {}
-        receiver = modifiers.get("pre")
-        return bool(receiver) and self.registrar.allowed(receiver)
+        if not isinstance(modifiers, dict):
+            return self._reject(serder, "malformed q")
+        receiver, topic = modifiers.get("pre"), modifiers.get("topic")
+        if not isinstance(receiver, str) or not receiver or not self.registrar.allowed(receiver):
+            return self._reject(serder, "recipient not registered")
+        if not isinstance(topic, str) or not topic:
+            return self._reject(serder, "missing topic")
+        if serder.pvrsn.major >= 2:
+            return True  # v2 nest/digest binding already checked by super()
+        embeds = serder.ked.get("e")
+        if not isinstance(embeds, dict) or not isinstance(embeds.get("evt"), dict):
+            return self._reject(serder, "no e.evt payload")
+        if not attachments or len(attachments) != 1 or attachments[0][0].qb64 != self._V1_EVT_PATH:
+            return self._reject(serder, "v1 payload must be exactly one e.evt pathed group")
+        try:
+            serdering.SerderKERI(sad=embeds["evt"])  # verify=True: SAID must match
+        except Exception:
+            return self._reject(serder, "e.evt SAID invalid")
+        return True
+
+    @staticmethod
+    def _reject(serder, reason):
+        # Fixed reasons only: no sender-controlled bytes or exception text in the log.
+        logger.warning("Dropped /fwd from %s said=%s: %s", serder.pre, serder.said, reason)
+        return False
 
 
 class MailboxParser(parsing.Parser):
@@ -138,7 +170,9 @@ class MailboxParser(parsing.Parser):
     attachments (hab.endorse(gvrsn=Vrsn_2_0)). Under the v2 genus ``-L``/``--L`` are
     (Big)WitnessIdxSigs, which an exn never uses. For a v1 exn on /fwd only, read that
     group as pathed material (same byte count); everything else parses as before.
-    Signatures, the registrar check and ForwardHandler are unchanged.
+    Only how that counter is read changes: the Exchanger still checks the signature, and
+    RegisteredForwardHandler.verify still checks the recipient and binds a v1 body to
+    exactly one SAID-valid ``e.evt``, so keep that check when removing this shim.
     Remove once deployed witnesses no longer run keripy <= 84ef932. See kf-mailbox#3.
     """
 
