@@ -22,7 +22,7 @@ from hio.help import decking
 from keri import help, kering
 from keri.app import forwarding, habbing, storing
 from keri.app.indirecting import HttpEnd, createHttpServer
-from keri.core import coring, eventing, parsing
+from keri.core import coring, eventing, parsing, serdering
 from keri.db import dbing, koming
 from keri.end.ending import OOBI_AID_HEADER, OOBIEnd
 from keri.help import helping
@@ -127,6 +127,34 @@ class RegisteredForwardHandler(forwarding.ForwardHandler):
         modifiers = serder.ked.get("q") or {}
         receiver = modifiers.get("pre")
         return bool(receiver) and self.registrar.allowed(receiver)
+
+
+class MailboxParser(parsing.Parser):
+    """Public-intake parser that also reads keripy ``Poster.forward`` envelopes.
+
+    keripy Poster.forward (forwarding.py, unchanged bd5a0bb..84ef932) builds a v1 ``/fwd``
+    exn with specialExchange(version=Vrsn_1_0), whose embed counter is always the v1
+    PathedMaterialCouples code ``-L`` (``--L`` when big), then endorses it with v2-genus
+    attachments (hab.endorse(gvrsn=Vrsn_2_0)). Under the v2 genus ``-L``/``--L`` are
+    (Big)WitnessIdxSigs, which an exn never uses. For a v1 exn on /fwd only, read that
+    group as pathed material (same byte count); everything else parses as before.
+    Signatures, the registrar check and ForwardHandler are unchanged.
+    Remove once deployed witnesses no longer run keripy <= 84ef932. See kf-mailbox#3.
+    """
+
+    def _WitnessIdxSigs2(self, exts, ims, ctr, cold, abort):
+        serder = exts.serder
+        if (isinstance(serder, serdering.SerderKERI)
+                and serder.pvrsn.major == kering.Vrsn_1_0.major
+                and serder.ilk == kering.Ilks.exn
+                and serder.ked.get("r") == forwarding.ForwardHandler.resource):
+            # Not yet authenticated: the Exchanger checks the signature later, so quote the AID.
+            logger.info("Reading v1 pathed counter %s on legacy Poster.forward /fwd from %r said=%s",
+                        ctr.name, serder.pre, serder.said)
+            return (yield from self._PathedMaterialCouples(exts=exts, ims=ims, ctr=ctr,
+                                                           cold=cold, abort=abort))
+        return (yield from super()._WitnessIdxSigs2(exts=exts, ims=ims, ctr=ctr,
+                                                    cold=cold, abort=abort))
 
 
 class MailboxStart(doing.DoDoer):
@@ -311,7 +339,7 @@ class MailboxService(doing.DoDoer):
         self.exc = exchanging.Exchanger(hby=self.hby, handlers=[forwarder])
         self.kvy = eventing.Kevery(db=self.hby.db, lax=True, local=False, rvy=self.hby.rvy, cues=cues)
         self.kvy.registerReplyRoutes(router=self.hby.rtr)
-        self.parser = parsing.Parser(
+        self.parser = MailboxParser(
             framed=True,
             kvy=self.kvy,
             exc=self.exc,

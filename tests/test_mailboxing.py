@@ -1,16 +1,30 @@
 # -*- encoding: utf-8 -*-
 """Smoke the hosted mailbox deposit path used by Locksmith IPEX forwarding."""
+import base64
+import contextlib
+import json
+import logging
+import pathlib
+import types
+
 import falcon
 import pytest
 from falcon import testing
-from keri.app import habbing
+from keri import kering
+from keri.app import forwarding, habbing, httping
 from keri.app.forwarding import StreamPoster
 from keri.app.httping import CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE
+from keri.core import eventing, parsing, signing
+from keri.core.counting import Codens, Counter
 from keri.core.eventing import exchange, messagize, query
 from keri.core.serdering import SerderKERI
-from keri.kering import Kinds, Roles, Schemes, Vrsn_2_0
+from keri.kering import Kinds, Roles, Schemes, Vrsn_1_0, Vrsn_2_0
+from keri.peer import exchanging
 
+from kfmailbox import mailboxing
 from kfmailbox.mailboxing import MailboxService
+
+FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 
 
 def test_two_controllers_exchange_through_registered_mailbox():
@@ -254,3 +268,344 @@ def test_public_app_cors_allowlist_and_boot_isolation():
 def test_mailbox_rejects_invalid_origins(origins):
     with pytest.raises(ValueError):
         MailboxService(temp=True, corsAllowOrigins=origins)
+
+
+# --- kf-mailbox#3: keripy Poster.forward /fwd envelopes -----------------------------------------
+#
+# keripy Poster.forward (bd5a0bb..84ef932; witness-hk's Respondant uses it to answer a holder's
+# queries) sends a v1 /fwd exn endorsed with v2-genus attachments, but counts the embedded payload
+# with the v1 PathedMaterialCouples code -L. Under the v2 genus -L is WitnessIdxSigs, so extraction
+# failed, the deposit was still answered 204, and nothing was stored.
+
+
+class Capture:
+    """Stands in for agenting.HTTPMessenger: Poster.forward appends one envelope to msgs."""
+
+    idle = True
+
+    def __init__(self):
+        self.msgs = []
+
+
+class ClientStub:
+    """hio http Client stand-in for keripy httping.streamCESRRequests."""
+
+    requester = types.SimpleNamespace(path="/")
+
+    def __init__(self):
+        self.requests = []
+
+    def request(self, method, path, headers, body):
+        self.requests.append(dict(method=method, path=path, headers=headers, body=body))
+
+
+class LogRecords(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+    def messages(self, level=logging.DEBUG):
+        return [record.getMessage() for record in self.records if record.levelno >= level]
+
+
+@pytest.fixture
+def keri_log():
+    """Capture the shared hio/keripy logger (kfmailbox logs through the same singleton)."""
+    logger = mailboxing.logger
+    level = logger.level
+    handler = LogRecords()
+    logger.addHandler(handler)
+
+    def at(lvl):
+        logger.setLevel(lvl)
+        return handler
+
+    yield at
+    logger.removeHandler(handler)
+    logger.setLevel(level)
+
+
+def deposit(service, body, method="PUT", headers=None):
+    """Send one request through the public WSGI app (CORS middleware and keripy HttpEnd)."""
+    headers = headers if headers is not None else {
+        "Content-Type": "application/cesr", "CESR-DESTINATION": service.hab.pre}
+    # create_environ, not simulate_put: falcon's validator rejects HttpEnd's Content-Type on a 204.
+    environ = testing.create_environ(path="/", method=method, body=bytes(body), headers=headers)
+    started = testing.StartResponseMock()
+    assert b"".join(service.publicApp(environ, started)) == b""
+    assert started.status == falcon.HTTP_204
+
+
+def drain(service):
+    """What MailboxStart.msgDo and escrowDo do on each pass."""
+    service.parser.parse(local=False)
+    service.kvy.processEscrows()
+    service.exc.processEscrow()
+
+
+def stored(service, recp, topic="replay"):
+    return [bytes(row[-1]) for row in service.mbx.cloneTopicIter(topic=f"{recp}/{topic}")]
+
+
+def openWorld(stack, monkeypatch, witnessKind=Kinds.cesr, issuerKind=Kinds.json):
+    """A mailbox, a witness wired as witness-hk wires it, a holder, and an issuer with icp/rot/ixn."""
+    service = MailboxService(temp=True)
+    stack.callback(service.close, clear=True)
+    hby = stack.enter_context(habbing.openHby(name="witness", temp=True, version=Vrsn_2_0))
+    _, holder = stack.enter_context(habbing.openHab(name="holder", temp=True, version=Vrsn_2_0))
+    _, issuer = stack.enter_context(habbing.openHab(name="issuer", temp=True, version=Vrsn_2_0,
+                                                    kind=issuerKind))
+    # witness-hk: Habery(version=Vrsn_2_0), makeHab(transferable=False, kind=cesr)
+    witness = hby.makeHab(name="witness", transferable=False, version=Vrsn_2_0, kind=witnessKind)
+    issuer.rotate(kind=issuerKind, version=Vrsn_2_0)
+    issuer.interact(data=[], kind=issuerKind, version=Vrsn_2_0)
+    hby.psr.parse(ims=bytearray(issuer.replay(gvrsn=Vrsn_2_0)), local=False)
+
+    sent = []
+    monkeypatch.setattr(forwarding, "messengerFrom",
+                        lambda hab, pre, urls: sent.append(Capture()) or sent[-1])
+    poster = forwarding.Poster(hby=hby)  # Respondant's Poster: version defaults to hby.version (v2)
+    poster.extend = lambda doers: None
+    ends = {service.hab.pre: {Schemes.http: service.url}}
+
+    def forward(payload, recp=None, topic="replay", hab=None):
+        """keripy Poster.forward as Respondant.cueDo drives it; returns the queued envelope."""
+        raw = bytearray(payload)
+        serder = SerderKERI(raw=raw)
+        del raw[:serder.size]
+        for _ in poster.forward(hab or witness, ends, recp=recp or holder.pre, serder=serder,
+                                atc=raw, topic=topic):
+            pass
+        return bytes(sent.pop().msgs[0])
+
+    # Kevery's answer to a `logs` query (keri/core/eventing.py processQuery)
+    replays = [bytes(msg) for msg in hby.db.clonePreIter(pre=issuer.pre, fn=0, version=Vrsn_2_0)]
+    return types.SimpleNamespace(service=service, hby=hby, holder=holder, issuer=issuer,
+                                 witness=witness, ends=ends, forward=forward, replays=replays)
+
+
+@pytest.fixture
+def world(monkeypatch):
+    with contextlib.ExitStack() as stack:
+        yield openWorld(stack, monkeypatch)
+
+
+def streamPosterBodies(w, payload, topic="replay"):
+    """The same payload as a native v2 /fwd from keripy StreamPoster (Locksmith's path)."""
+    with habbing.openHby(name="streamer", temp=True, version=Vrsn_2_0) as hby:
+        hab = hby.makeHab(name="streamer", transferable=False, version=Vrsn_2_0, kind=Kinds.cesr)
+        hab.endsFor = lambda recp: {Roles.mailbox: w.ends}
+        poster = StreamPoster(hby=hby, hab=hab, recp=w.holder.pre, topic=topic, version=Vrsn_2_0)
+        serder = SerderKERI(raw=bytearray(payload))
+        poster.send(serder=serder, attachment=bytes(payload[serder.size:]), gvrsn=Vrsn_2_0)
+        return [bytes(request["body"]) for messenger in poster.deliver()
+                for request in messenger.client.requests]
+
+
+def mixedEnvelope(hab, route, payload, recp, topic="replay"):
+    """Poster.forward's shape (v1 body, v2-genus endorsement, v1 -L embed counter) on any route."""
+    exn, atc = exchanging.specialExchange(sender=hab.pre, route=route,
+                                          modifiers=dict(pre=recp, topic=topic), attributes={},
+                                          embeds=dict(evt=bytearray(payload)), version=Vrsn_1_0)
+    return bytearray(hab.endorse(serder=exn, last=False, framed=True, gvrsn=Vrsn_2_0)) + atc
+
+
+# Positive
+
+
+def test_witness_replay_from_v1_poster_forward_is_stored(world):
+    """witness-hk answers a holder's `logs` query through keripy Respondant -> Poster.forward."""
+    w = world
+    w.service.registrar.allow(w.holder.pre)
+    for payload in w.replays:  # Respondant.cueDo "replay" cue, topic="replay"
+        # A kind=cesr witness leads with a native CESR message, so keripy 84ef932
+        # HTTPMessenger.msgDo PUTs the whole envelope as one application/cesr body.
+        deposit(w.service, w.forward(payload))
+        drain(w.service)
+    assert stored(w.service, w.holder.pre) == w.replays
+
+
+@pytest.mark.parametrize("witnessKind", ["cesr", "json"])
+def test_recorded_keripy_84ef932_poster_forward_is_stored(witnessKind):
+    """Wire bytes recorded from keripy 84ef932 (witness-hk 126aafa's pin).
+
+    See tests/fixtures/make_poster_forward_84ef932.py. The cesr witness is how witness-hk
+    deploys (one PUT per envelope); the json witness is the issue's report (POSTs).
+    """
+    fixture = json.loads((FIXTURES / "poster_forward_84ef932.json").read_text())
+    assert fixture["keripy"] == "84ef932faa9c9609aa9576256f6bb64982fbaaba"
+    witness = fixture["witnesses"][witnessKind]
+    payloads = [base64.b64decode(payload) for payload in fixture["payloads"]]
+    payloads = payloads[-len(witness["envelopes"]):]
+    service = MailboxService(temp=True)
+    try:
+        service.registrar.allow(fixture["holder"])
+        for envelope in witness["envelopes"]:
+            for request in envelope:
+                deposit(service, base64.b64decode(request["body"]), method=request["method"],
+                        headers=request["headers"])
+            drain(service)
+        assert stored(service, fixture["holder"], fixture["topic"]) == payloads
+    finally:
+        service.close(clear=True)
+
+
+def test_json_witness_poster_forward_over_post_is_stored(monkeypatch):
+    """A kind=json witness: HTTPMessenger splits the envelope into one POST per message."""
+    with contextlib.ExitStack() as stack:
+        w = openWorld(stack, monkeypatch, witnessKind=Kinds.json)
+        w.service.registrar.allow(w.holder.pre)
+        for payload in w.replays:
+            client = ClientStub()
+            assert httping.streamCESRRequests(client=client, ims=bytearray(w.forward(payload)),
+                                              dest=w.service.hab.pre) == len(client.requests) > 1
+            for request in client.requests:
+                headers = {key: value.decode() if isinstance(value, (bytes, bytearray)) else str(value)
+                           for key, value in request["headers"].items() if key != "Content-Length"}
+                deposit(w.service, request["body"], method="POST", headers=headers)
+            drain(w.service)
+        assert stored(w.service, w.holder.pre) == w.replays
+
+
+def test_respondant_topics_receipt_and_reply_are_stored(world):
+    """The other two Respondant cues: a witness receipt and a signed reply."""
+    w = world
+    w.service.registrar.allow(w.holder.pre)
+    event = w.issuer.kever.serder
+    receipt = bytes(w.witness.receipt(event, framed=True, version=event.pvrsn, kind=event.kind,
+                                      gvrsn=event.pvrsn))
+    rpy = eventing.reply(pre=w.witness.pre, route=f"/ksn/{w.witness.pre}",
+                         data=w.hby.kevers[w.issuer.pre].state()._asdict(),
+                         version=Vrsn_2_0, pvrsn=Vrsn_2_0, gvrsn=Vrsn_2_0, kind=Kinds.json)
+    reply = bytes(w.witness.endorse(rpy, framed=False, gvrsn=rpy.pvrsn))
+    for topic, payload in (("receipt", receipt), ("reply", reply)):
+        deposit(w.service, w.forward(payload, topic=topic))
+        drain(w.service)
+        assert stored(w.service, w.holder.pre, topic) == [payload]
+
+
+def test_cesr_native_issuer_payload_is_stored(monkeypatch):
+    with contextlib.ExitStack() as stack:
+        w = openWorld(stack, monkeypatch, issuerKind=Kinds.cesr)
+        assert len(w.replays) == 3 and all(payload.startswith(b"-F") for payload in w.replays)
+        w.service.registrar.allow(w.holder.pre)
+        for payload in w.replays:
+            deposit(w.service, w.forward(payload))
+            drain(w.service)
+        assert stored(w.service, w.holder.pre) == w.replays
+
+
+def test_big_pathed_counter(world):
+    """Past 4095 quadlets specialExchange switches to --L, v2's BigWitnessIdxSigs."""
+    w = world
+    big = w.replays[0] + b"-CAA" * 4200
+    exn, atc = exchanging.specialExchange(sender=w.witness.pre, route="/fwd",
+                                          modifiers=dict(pre=w.holder.pre, topic="replay"),
+                                          attributes={}, embeds=dict(evt=bytearray(big)),
+                                          version=Vrsn_1_0)
+    assert atc.startswith(b"--L")
+    ims = bytearray(w.witness.endorse(serder=exn, last=False, framed=True, gvrsn=Vrsn_2_0)) + atc
+    exts = mailboxing.MailboxParser(version=Vrsn_2_0).parseOneBare(ims=ims, framed=True,
+                                                                   processive=False)
+    assert len(exts.ptds) == 1 and len(exts.cigars) == 1 and not exts.wigers
+
+    w.service.registrar.allow(w.holder.pre)
+    deposit(w.service, w.forward(big))
+    drain(w.service)
+    assert stored(w.service, w.holder.pre) == [big]
+
+
+def test_poster_forward_does_not_flush_stream_poster_deposit(world):
+    """Both deposits share parser.ims; a failed extraction used to flush the good one too.
+
+    This passes because the Poster.forward deposit now parses. Parsator still runs
+    `del ims[:]` on any extraction error, so the flush itself is not fixed here.
+    """
+    w = world
+    w.service.registrar.allow(w.holder.pre)
+    deposit(w.service, w.forward(w.replays[0]))
+    for body in streamPosterBodies(w, w.replays[1]):
+        deposit(w.service, body)
+    drain(w.service)
+    rows = stored(w.service, w.holder.pre)
+    assert len(rows) == 2 and rows[0] == w.replays[0]
+    # StreamPoster rows are stored in v2 nested form, so compare the event SAID.
+    nested = parsing.Parser(version=Vrsn_2_0).parseOneBare(ims=bytearray(rows[1]), framed=True,
+                                                         processive=False)
+    assert nested.serder.said == SerderKERI(raw=bytearray(w.replays[1])).said
+
+
+# Regression (v2 / StreamPoster)
+
+
+def test_stream_poster_v2_fwd_unchanged(world, keri_log):
+    w = world
+    records = keri_log(logging.INFO)
+    w.service.registrar.allow(w.holder.pre)
+    for payload in w.replays:
+        for body in streamPosterBodies(w, payload):
+            deposit(w.service, body)
+        drain(w.service)
+    rows = stored(w.service, w.holder.pre)
+    assert [parsing.Parser(version=Vrsn_2_0).parseOneBare(ims=bytearray(row), framed=True,
+                                                          processive=False).serder.said
+            for row in rows] == [SerderKERI(raw=bytearray(payload)).said for payload in w.replays]
+    assert not [m for m in records.messages() if "legacy Poster.forward" in m]
+
+
+def test_v2_witness_sigs_on_v1_bodies_unchanged():
+    """-L stays WitnessIdxSigs for every v1 body except a v1 exn on /fwd."""
+    with habbing.openHab(name="ctl", temp=True, version=Vrsn_2_0) as (_, hab):
+        signer = signing.Salter(raw=b"0123456789abcdef").signer(transferable=False, temp=True)
+        other, _ = exchanging.specialExchange(sender=hab.pre, route="/other", modifiers={},
+                                              attributes={}, embeds={}, version=Vrsn_1_0)
+        fwd, _ = exchanging.specialExchange(sender=hab.pre, route="/fwd",
+                                            modifiers=dict(pre=hab.pre, topic="x"), attributes={},
+                                            embeds={}, version=Vrsn_1_0)
+        siger = signing.Siger(raw=signer.sign(other.raw).raw, index=0)
+        atc = Counter(Codens.WitnessIdxSigs, count=len(siger.qb64b) // 4,
+                      version=Vrsn_2_0).qb64b + siger.qb64b
+        parser = mailboxing.MailboxParser(version=Vrsn_2_0)
+        exts = parser.parseOneBare(ims=bytearray(other.raw + atc), framed=True, processive=False)
+        assert other.ked["v"].startswith("KERI10") and len(exts.wigers) == 1 and not exts.ptds
+        exts = parser.parseOneBare(ims=bytearray(fwd.raw + atc), framed=True, processive=False)
+        assert not exts.wigers and len(exts.ptds) == 1
+
+
+def test_shim_scope_and_upstream_pin(world):
+    w = world
+    notFwd = mixedEnvelope(w.witness, "/not-fwd", w.replays[0], w.holder.pre)
+    with pytest.raises(kering.ExtractionError):
+        mailboxing.MailboxParser(version=Vrsn_2_0).parseOneBare(ims=notFwd, framed=True,
+                                                                processive=False)
+    # Stock keripy still fails on Poster.forward's envelope. When this starts passing,
+    # keripy has fixed the mixed genus and MailboxParser can be reconsidered.
+    fwd = mixedEnvelope(w.witness, "/fwd", w.replays[0], w.holder.pre)
+    with pytest.raises(kering.ExtractionError):
+        parsing.Parser(version=Vrsn_2_0).parseOneBare(ims=fwd, framed=True, processive=False)
+
+
+def test_keripy_dispatch_table_guard():
+    """MailboxParser overrides keripy's v2 -L/--L handler by name; fail loudly if it moves."""
+    methods = parsing.Parser.Methods[2][0]
+    assert methods[Codens.WitnessIdxSigs] == "_WitnessIdxSigs2"
+    assert methods[Codens.BigWitnessIdxSigs] == "_WitnessIdxSigs2"
+    assert parsing.Parser.Methods[1][0][Codens.PathedMaterialCouples] == "_PathedMaterialCouples"
+    assert "_WitnessIdxSigs2" in vars(mailboxing.MailboxParser)
+
+
+def test_shim_log_line_quotes_unauthenticated_sender(world, keri_log):
+    """The shim logs before the Exchanger checks the signature, so the AID is sender-controlled."""
+    w = world
+    records = keri_log(logging.INFO)
+    exn, atc = exchanging.specialExchange(sender="B\nforged log line", route="/fwd",
+                                          modifiers=dict(pre=w.holder.pre, topic="replay"),
+                                          attributes={}, embeds=dict(evt=bytearray(w.replays[0])),
+                                          version=Vrsn_1_0)
+    ims = bytearray(w.witness.endorse(serder=exn, last=False, framed=True, gvrsn=Vrsn_2_0)) + atc
+    mailboxing.MailboxParser(version=Vrsn_2_0).parseOneBare(ims=ims, framed=True, processive=False)
+    shim = [m for m in records.messages(logging.INFO) if "legacy Poster.forward" in m]
+    assert len(shim) == 1 and "\n" not in shim[0] and "'B\\nforged log line'" in shim[0]
