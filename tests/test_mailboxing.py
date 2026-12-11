@@ -2,9 +2,11 @@
 """Smoke the hosted mailbox deposit path used by Locksmith IPEX forwarding."""
 import base64
 import contextlib
+import io
 import json
 import logging
 import pathlib
+import sys
 import types
 
 import falcon
@@ -893,10 +895,11 @@ def test_v1_fwd_with_v2_P_counter_still_accepted(world):
 @pytest.fixture
 def restoreLogLevel():
     logger = mailboxing.logger
-    level, oglerLevel = logger.level, keri_help.ogler.level
+    level, oglerLevel, filters = logger.level, keri_help.ogler.level, list(logger.filters)
     yield logger
     keri_help.ogler.level = oglerLevel
     logger.setLevel(level)
+    logger.filters[:] = filters
 
 
 def test_cli_log_level(monkeypatch, restoreLogLevel):
@@ -943,3 +946,81 @@ def test_shim_use_logged_at_info(world, keri_log):
         drain(w.service)
     assert stored(w.service, w.holder.pre) == w.replays
     assert len([m for m in records.messages(logging.INFO) if "legacy Poster.forward" in m]) == 3
+
+
+def badRaw(t="exn", d="E" + "A" * 43, **fields):
+    """A v1 JSON message an unauthenticated client can send; keripy logs it when it fails."""
+    sad = dict(v="", t=t, d=d, **fields)
+    for _ in range(2):
+        sad["v"] = coring.versify(proto=kering.Protocols.keri, pvrsn=Vrsn_1_0, kind=Kinds.json,
+                                  size=len(json.dumps(sad, separators=(",", ":")).encode()))
+    return json.dumps(sad, separators=(",", ":")).encode()
+
+
+@pytest.fixture
+def cliLog(monkeypatch, restoreLogLevel):
+    """The shared logger as `kfmailbox serve` sets it up, writing through the ogler formatter."""
+    monkeypatch.setattr(cli, "setup", lambda **kwa: [])
+    monkeypatch.setattr(cli.doing.Doist, "do", lambda self, doers=None, **kwa: None)
+    monkeypatch.delenv("KF_MAILBOX_LOG_LEVEL", raising=False)
+    logger = restoreLogLevel
+    out = io.StringIO()
+    handler = logging.StreamHandler(out)
+    handler.setFormatter(keri_help.ogler.baseFormatter)
+
+    def serve(*argv):
+        assert cli.main(list(argv)) == 0
+        logger.addHandler(handler)
+        return out
+
+    yield serve
+    logger.removeHandler(handler)
+
+
+FORGED = "keri: Dropped /fwd from BForgedAID said=EForged: recipient not registered"
+
+
+@pytest.mark.parametrize("level", ["WARNING", "DEBUG"])  # DEBUG adds keripy's tracebacks
+def test_sender_cannot_forge_log_lines(world, cliLog, level):
+    w = world
+    out = cliLog("--log-level", level)
+    deposit(w.service, badRaw(t=f"zz\n{FORGED}\r\n{FORGED}\u2028{FORGED}"))
+    drain(w.service)
+    text = out.getvalue()
+    assert "Invalid packet type" in text  # keripy's ERROR line did reach the log
+    assert not [line for line in text.splitlines() if line.startswith("keri: Dropped")]
+    assert all(line.startswith("keri: ") for line in text.splitlines())
+    assert "zz\\n" + FORGED in text  # escaped, still readable
+
+
+def test_log_records_are_bounded(world, cliLog):
+    w = world
+    out = cliLog()
+    body = badRaw(r="/fwd", q={}, a={"pad": "Z" * 200_000}, e={})  # wrong d: logged 3 times
+    deposit(w.service, body)
+    drain(w.service)
+    lines = out.getvalue().splitlines()
+    assert lines and all(len(line) <= cli.MAX_LOG_CHARS + 100 for line in lines)
+    assert len(out.getvalue()) < len(body) // 10
+    assert [line for line in lines if "[truncated" in line]
+
+
+
+def test_one_line_log_filter():
+    def filtered(msg, *args, exc_info=None):
+        record = logging.LogRecord("keri", logging.ERROR, __file__, 1, msg, args, exc_info)
+        assert cli.LOG_FILTER.filter(record) is True
+        assert record.args == () and record.exc_info is None and record.exc_text is None
+        return record.getMessage()
+
+    assert filtered("a %s b", "x\x00\x1b[31m\x85 y") == "a x\\u0000\\u001b[31m\\u0085\\u2029y b"
+    assert filtered("%s", "z" * cli.MAX_LOG_CHARS) == "z" * cli.MAX_LOG_CHARS
+    assert filtered("%s", "z" * (cli.MAX_LOG_CHARS + 1)).endswith(
+        f"...[truncated, {cli.MAX_LOG_CHARS + 1} chars]")
+    assert len(filtered("%s", "\n" * cli.MAX_LOG_CHARS)) <= cli.MAX_LOG_CHARS + 40
+    assert filtered("%s %s", "only one") == "'%s %s' % ('only one',)"
+    try:
+        raise ValueError("bad\nline")
+    except ValueError:
+        text = filtered("failed", exc_info=sys.exc_info())
+    assert "\n" not in text and text.startswith("failed\\nTraceback") and "bad\\nline" in text
