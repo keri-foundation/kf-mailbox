@@ -1005,7 +1005,6 @@ def test_log_records_are_bounded(world, cliLog):
     assert [line for line in lines if "[truncated" in line]
 
 
-
 def test_one_line_log_filter():
     def filtered(msg, *args, exc_info=None):
         record = logging.LogRecord("keri", logging.ERROR, __file__, 1, msg, args, exc_info)
