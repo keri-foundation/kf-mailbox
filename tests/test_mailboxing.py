@@ -499,10 +499,44 @@ def test_cesr_native_issuer_payload_is_stored(monkeypatch):
         assert stored(w.service, w.holder.pre) == w.replays
 
 
+def test_v1_genus_payload_attachments_are_stored(world):
+    """A v1 KEL replayed in the v1 genus: its attachments parse only as v1."""
+    w = world
+    w.service.registrar.allow(w.holder.pre)
+    with habbing.openHab(name="v1issuer", temp=True, version=Vrsn_1_0) as (hby, issuer):
+        issuer.rotate(version=Vrsn_1_0)
+        payloads = [bytes(msg) for msg in hby.db.clonePreIter(pre=issuer.pre, fn=0, version=Vrsn_1_0)]
+    assert len(payloads) == 2 and all(payload.startswith(b'{"v":"KERI10') for payload in payloads)
+    with pytest.raises(Exception):  # keripy raises TypeError here, not ExtractionError
+        parsing.Parser(version=Vrsn_2_0).parseOneBare(ims=bytearray(payloads[0]), framed=True,
+                                                      processive=False)
+    for payload in payloads:
+        deposit(w.service, w.forward(payload))
+        drain(w.service)
+    assert stored(w.service, w.holder.pre) == payloads
+
+
+def bigPayload(payload, sigs=200):
+    """payload with its attachment group grown past 4095 quadlets by many witness signatures."""
+    size = SerderKERI(raw=bytearray(payload)).size
+    outer = Counter(qb64b=payload[size:], version=Vrsn_2_0)
+    assert outer.name == "AttachmentGroup"
+    signer = signing.Salter(raw=b"0123456789abcdef").signer(transferable=False, temp=True)
+    wigs = signing.Siger(raw=signer.sign(b"pad").raw, index=0).qb64b * sigs
+    body = (payload[size + outer.byteSize():]
+            + Counter(Codens.BigWitnessIdxSigs, count=len(wigs) // 4, version=Vrsn_2_0).qb64b + wigs)
+    big = (payload[:size] + Counter(Codens.BigAttachmentGroup, count=len(body) // 4,
+                                    version=Vrsn_2_0).qb64b + body)
+    ims = bytearray(big)
+    exts = parsing.Parser(version=Vrsn_2_0).parseOneBare(ims=ims, framed=True, processive=False)
+    assert not ims and len(exts.wigers) == sigs
+    return big
+
+
 def test_big_pathed_counter(world):
     """Past 4095 quadlets specialExchange switches to --L, v2's BigWitnessIdxSigs."""
     w = world
-    big = w.replays[0] + b"-CAA" * 4200
+    big = bigPayload(w.replays[0])
     exn, atc = exchanging.specialExchange(sender=w.witness.pre, route="/fwd",
                                           modifiers=dict(pre=w.holder.pre, topic="replay"),
                                           attributes={}, embeds=dict(evt=bytearray(big)),
@@ -772,6 +806,74 @@ def test_malformed_q_returns_false(world, q):
     assert handler.verify(serder=v2(good), attachments=[], nests=nests) is True
     assert handler.verify(serder=v1(q), attachments=evt) is False
     assert handler.verify(serder=v2(q), attachments=[], nests=nests) is False
+
+
+def overcountedFwd(hab, recp, payload, extra, code):
+    """A v1 /fwd whose unsigned pathed count claims `extra` quadlets past its own payload."""
+    exn, atc = exchanging.specialExchange(sender=hab.pre, route="/fwd",
+                                          modifiers=dict(pre=recp, topic="loot"), attributes={},
+                                          embeds=dict(evt=bytearray(payload)), version=Vrsn_1_0)
+    atc = bytes(atc)
+    ctr = Counter(qb64b=atc, version=Vrsn_1_0)
+    version = Vrsn_1_0 if code == "-L" else Vrsn_2_0
+    group = Counter(Codens.PathedMaterialCouples, count=ctr.count + extra,
+                    version=version).qb64b + atc[ctr.byteSize():]
+    assert group.startswith(code.encode())
+    return bytes(hab.endorse(serder=exn, last=False, framed=True, gvrsn=Vrsn_2_0)) + group, exn.said
+
+
+def _naiveOvercount(payload, extra):
+    """The payload as sent; only the outer pathed count reaches past it."""
+    return payload
+
+
+def _innerPathedGroup(payload, extra):
+    """The payload's own AttachmentGroup ends in an opaque -P group that reaches past it."""
+    size = SerderKERI(raw=bytearray(payload)).size
+    outer = Counter(qb64b=payload[size:], version=Vrsn_2_0)
+    inner = payload[size + outer.byteSize():]
+    pmc = Counter(Codens.PathedMaterialCouples, count=extra, version=Vrsn_2_0).qb64b
+    group = Counter(outer.code, count=(len(inner) + len(pmc)) // 4 + extra, version=Vrsn_2_0).qb64b
+    return payload[:size] + group + inner + pmc
+
+
+def _innerNestedMessage(payload, extra):
+    """The payload's own AttachmentGroup is over-counted, so the next message parses as a nest."""
+    size = SerderKERI(raw=bytearray(payload)).size
+    outer = Counter(qb64b=payload[size:], version=Vrsn_2_0)
+    group = Counter(outer.code, count=outer.count + extra, version=Vrsn_2_0).qb64b
+    return payload[:size] + group + payload[size + outer.byteSize():]
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="Known limitation: public deposits share parser.ims, and the pathed "
+                          "count is unsigned. Needs per-deposit parsing (follow-up).")
+@pytest.mark.parametrize("shape", [_naiveOvercount, _innerPathedGroup, _innerNestedMessage])
+@pytest.mark.parametrize("code", ["-L", "-P"])
+def test_overcounted_pathed_group_captures_next_deposit(monkeypatch, code, shape):
+    """A registered sender can pull the next deposit in parser.ims into its own mailbox.
+
+    Already possible on main with -P. No check in verify can stop it: the payload's
+    attachments are the sender's own bytes and can always absorb the captured tail (an opaque
+    -P group, or an over-counted AttachmentGroup that takes the victim as a nested message).
+    When per-deposit parsing lands this starts passing and strict xfail fails: drop the mark.
+    """
+    with contextlib.ExitStack() as stack:
+        # A native-CESR victim is quadlet-aligned, so every shape can take it whole.
+        w = openWorld(stack, monkeypatch, issuerKind=Kinds.cesr)
+        evil = w.hby.makeHab(name="evil", transferable=False, version=Vrsn_2_0)
+        w.service.registrar.allow(w.holder.pre)
+        w.service.registrar.allow(evil.pre)
+        victim = w.replays[0]  # someone publishing the issuer's icp to the mailbox
+        if len(victim) % 4:  # not an AssertionError: a broken setup must fail, not xfail
+            pytest.fail(f"victim is not quadlet-aligned ({len(victim)} bytes)")
+        extra = len(victim) // 4
+        body, said = overcountedFwd(evil, evil.pre, shape(w.replays[1], extra), extra, code)
+        deposit(w.service, body)
+        deposit(w.service, victim)  # lands in the same buffer before the next parse pass
+        drain(w.service)
+        assert stored(w.service, evil.pre, "loot") == []
+        assert w.issuer.pre in w.service.hby.kevers
 
 
 def test_v1_fwd_with_v2_P_counter_still_accepted(world):

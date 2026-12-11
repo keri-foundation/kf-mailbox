@@ -130,6 +130,12 @@ class RegisteredForwardHandler(forwarding.ForwardHandler):
         keripy's ForwardHandler binds the single nested payload to ``a.evt``. For v1, require
         the same here: one ``e.evt`` pathed group and a SAID-valid ``e.evt``. keripy
         Poster.forward always sends exactly that.
+
+        Not checked, and not checkable here: the pathed group's count is unsigned, and public
+        deposits share ``parser.ims``, so a registered sender can over-count it and pull the
+        next deposit into its own payload (already true on main with ``-P``). The payload's
+        attachments are the sender's own bytes, so they can always absorb the captured tail.
+        Only parsing each deposit on its own closes that. See the known-limitation tests.
         """
         if not super().verify(serder, attachments=attachments, nests=nests):
             return self._reject(serder, "envelope check failed")
